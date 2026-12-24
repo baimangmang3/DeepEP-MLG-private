@@ -93,9 +93,15 @@ private:
     };
     DispatchAsyncState dispatchAsync_{};
     uint32_t combineRowSequence_ = 0U;
+    uint32_t combineOffset_ = 0U;
     int32_t gmm2IssuedSequence_ = 0;
     __gm__ int32_t* activationReadyFlag_ = nullptr;
     bool activationPending_ = false;
+    bool orderedReady_ = false;
+    // One lane-aligned 32B vector in the unused tail of the dedicated
+    // Combine metadata region. This experiment uses scalar Combine routes.
+    static constexpr uint32_t READY_DELTA = (Aiv1ResidentUbLayout::CombineMetaRows - 1U) * META_INFO_SIZE;
+    static_assert(INT_CACHELINE >= 8 && META_INFO_SIZE == 8U);
     __aicore__ inline bool RetireActivation();
     __aicore__ inline bool NextAivSlice(AivTaskCursor& cursor, AivTaskKind kind);
     __aicore__ inline bool TryRunReadyActivation(AivTaskCursor& cursor, int32_t& readySequence);
@@ -318,8 +324,19 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunR
                                                           QuantScaleOutType, GMM1_TILE_M, FuseGateUp>(
         epilogueOp_, expertContext.problemShape, addr, gmmExecutionConfig_.blockJob, cursor.nextTile,
         static_cast<uint32_t>(begin.globalTokenIndex), OptimizedAscendTimer::AIV_SWIGLU_ISSUE, true);
-    AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(static_cast<TEventID>(Aiv1AsyncEvents::ActivationDone));
-    activationPending_ = true;
+    if (orderedReady_ && activationReadyFlag_ != nullptr) {
+        // Serialize on the store queue after ALL data and scale writes,
+        // including cross-column destinations. Preserve the V->MTE2 credit.
+        AscendC::GlobalTensor<int32_t> counter;
+        counter.SetGlobalBuffer(activationReadyFlag_);
+        AscendC::PipeBarrier<PIPE_MTE3>();
+        AscendC::SetAtomicAdd<int32_t>();
+        AscendC::DataCopy(counter, waveCombineScratch_.metaInfoTensor[READY_DELTA], 8U);
+        AscendC::SetAtomicNone();
+    } else {
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(static_cast<TEventID>(Aiv1AsyncEvents::ActivationDone));
+        activationPending_ = true;
+    }
     timer_.ClearSlice();
     if constexpr (ASYNC_GMM1) {
         // 归还事件槽；输出GM独立寻址不复用，SwiGLU的读入/量化/写出均保持原依赖。
@@ -370,6 +387,27 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunR
     // 当前 slice 已检查就绪，模板 true 跳过发送入口内的重复等待。计数只增不减，
     // 到本次算子结束前不会重置，因此检查与发送之间无需再次轮询。
     // timer 仍记录物理核；完整行发送及 UB 排空规则保持原样。
+    // Keep the original owner, ready check, physical row order and shared
+    // ring sequence. Between chunks only the scheduler may advance.
+    constexpr uint32_t chunk = 8U;
+    if (Preweight && commonConfig_.tokenNum == 2048U && commonConfig_.tokenHiddenDim == 7168U &&
+        commonConfig_.worldSize == 64U && commonConfig_.moeExpertPerRank == 9U && owned.count > chunk) {
+        const uint32_t start = owned.start + combineOffset_;
+        const uint32_t count = owned.count - combineOffset_ > chunk ? chunk : owned.count - combineOffset_;
+        GM_ADDR sliceOutput = params_.workspaceInfo.gmm2MmadResPtr +
+            begin.globalTokenIndex * commonConfig_.tokenHiddenDim * sizeof(bfloat16_t);
+        timer_.SetSlice(begin.expertIdx, begin.tokenIndexInExpert, rows);
+        {
+            OptimizedAscendTimerTileScope scope(timer_.Enabled() ? &timer_ : nullptr,
+                OptimizedAscendTimer::AIV_COMBINE_ISSUE, start, static_cast<uint32_t>(-1), count);
+            CombineWaveTokenRange(commonConfig_, waveCombineBuffers_, waveCombineScratch_, params_, sliceOutput,
+                                  start, count, begin.globalTokenIndex + start, combineRowSequence_);
+        }
+        timer_.ClearSlice();
+        combineOffset_ += count;
+        if (combineOffset_ == owned.count) combineOffset_ = 0U;
+        return true;
+    }
     RunTokenCombineSlice<true>(commonConfig_, combineJob, params_, expertContext, begin.tokenIndexInExpert, rows,
                                timer_, waveCombineScratch_, &waveCombineBuffers_, &combineRowSequence_);
     return true;
@@ -441,6 +479,14 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     if constexpr (ASYNC_GMM1) Gmm1AsyncCompletion::InitConsumer();
     // 一次初始化、逐块消费/归还，最后统一消费末个credit。初始化也覆盖零激活路径。
     Aiv1ActivationUb::Init();
+    orderedReady_ = Preweight && !computeReplay_ && commonConfig_.tokenNum == 2048U &&
+        commonConfig_.tokenHiddenDim == 7168U && commonConfig_.worldSize == 64U &&
+        commonConfig_.moeExpertPerRank == 9U && sharedExpertNum_ == 1U;
+    if (orderedReady_) {
+        for (uint32_t i = 0; i < 8U; ++i) waveCombineScratch_.metaInfoTensor.SetValue(READY_DELTA + i, i == 0U);
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(5);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(5);
+    }
     uint64_t dispatchWave = 0U;
     bool preferCombine = false;
     while (hasActivation || activationPending_ || hasCombine || !shared.done || dispatchAsync_.pending ||
@@ -468,8 +514,8 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
         }
         const bool hasDispatch = dispatchAsync_.pending || dispatch.expertIdx < commonConfig_.moeExpertPerRank;
         if (hasCombine && (preferCombine || !hasDispatch) && TryRunReadyCombine(combine)) {
-            hasCombine = NextAivSlice(combine, AivTaskKind::Combine);
-            preferCombine = false;
+            if (combineOffset_ == 0U) hasCombine = NextAivSlice(combine, AivTaskKind::Combine);
+            preferCombine = combineOffset_ != 0U;
             progressed = true;
         } else if (hasDispatch) {
             if (!dispatchAsync_.pending && dispatchGroups >= mGroupsPerWave_) {
@@ -490,6 +536,10 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     }
     // 生命周期的唯一收尾。先前slice的ready已发布；不重置仍在飞行的cursor或复用事件。
     Aiv1ActivationUb::Finish();
+    if (orderedReady_) {
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(Aiv1AsyncEvents::ActivationDone);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(Aiv1AsyncEvents::ActivationDone);
+    }
     DrainDispatchCopyBuffers<ActivationType, QuantScaleOutType, Preweight>(
         tokenDispatchConfig_, params_, tokenDispatchScratch_, dispatchAsync_.progress);
     DrainCombineRowBuffers(combineRowSequence_, waveCombineBuffers_.rowBufferCount, waveCombineBuffers_.eventBase);

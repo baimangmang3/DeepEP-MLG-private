@@ -59,7 +59,8 @@ struct ExpertDispatchCoreRange {
 // 行槽/credit跨专家owner范围存活；真正完成后才能发布ready，三类任务的常驻UB互不覆盖。
 struct DispatchCopyProgress {
     uint32_t issuedRows = 0U;
-    int32_t pendingRow = -1;
+    uint32_t outstanding = 0;
+    int32_t pendingRows[MAX_DISPATCH_BUFFER_COUNT]{};
 };
 
 // 一次只保留一个待发布owner范围；槽号跨任务递增，不能在yield时重置或消费empty事件。
@@ -126,6 +127,9 @@ __aicore__ inline void FetchDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
     }
     DataCopy(copyTmpTensor, remoteRankGlobalTensor[remoteCopyOffset], context.quantTokenScaleAlignBytes);
     SetFlag<AscendC::HardEvent::MTE2_MTE3>(eventId);
+    // The weight for this slot is ready as soon as this fetch completes.
+    // Later loads do not participate in this slot's scalar dependency.
+    if constexpr (TopkWeightsPrefetch) SetFlag<HardEvent::MTE2_S>(eventId);
 
     // 与DS相同，DMA进行时由Scalar直接写路由metadata；保留原256B/row ABI，单独隔离协议收益。
     // 该行只有一个owner；真正发布ready前会等待payload写出并执行DDR barrier。
@@ -159,7 +163,6 @@ __aicore__ inline void StoreDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
         // payload与权重随同一个MTE2完成；Scalar读UB前需要自己的完成边界。
         // 注意：Fetch 刚通过 WriteGmByPassDCache 写出 TOPK_INDEX，尚未经过 DSB_DDR，
         // 不可立即 ReadGmByPassDCache 回读同一 GM 地址，应直接读取同槽 UB 缓存的 topkSlot。
-        SetFlag<HardEvent::MTE2_S>(eventId);
         WaitFlag<HardEvent::MTE2_S>(eventId);
         auto metadata = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.metaInfoPtr) +
                         static_cast<uint64_t>(copyIdx) * META_INFO_SIZE;
@@ -192,11 +195,11 @@ __aicore__ inline void IssuePeerTokenCopies(const TokenDispatchConfig& context, 
     remoteRankGlobalTensor.SetGlobalBuffer(
         reinterpret_cast<__gm__ ActivationType*>(winRankAddr[remoteRankIdx] + context.quantWinOffset));
     for (int32_t issueIdx = 0; issueIdx < copyNum; ++issueIdx) {
-        // 单槽没有读写重叠空间，必须先写出；否则 reuse 会等一个尚未发布的 MTE3 事件。
-        if (bufferCount == 1 && progress.pendingRow >= 0) {
-            StoreDispatchTokenAndMetaInfo<ActivationType, QuantScaleType, TopkWeightsPrefetch>(context, params, scratch,
-                                                                                               0, progress.pendingRow);
-            progress.pendingRow = -1;
+        if (progress.outstanding == static_cast<uint32_t>(bufferCount)) {
+            const auto oldest = (progress.issuedRows - progress.outstanding) % bufferCount;
+            StoreDispatchTokenAndMetaInfo<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
+                context, params, scratch, oldest, progress.pendingRows[oldest]);
+            --progress.outstanding;
         }
         int32_t issueBufferIdx = progress.issuedRows % bufferCount;
         // count/route到达协议已经保证该GM索引可见；短任务无需再做DMA→UB→MTE2_S。
@@ -211,11 +214,8 @@ __aicore__ inline void IssuePeerTokenCopies(const TokenDispatchConfig& context, 
                                                                      topkIndex, remoteRankIdx, rowDstOffset + issueIdx,
                                                                      remoteRankGlobalTensor);
         }
-        if (progress.pendingRow >= 0) {
-            StoreDispatchTokenAndMetaInfo<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
-                context, params, scratch, (progress.issuedRows - 1U) % bufferCount, progress.pendingRow);
-        }
-        progress.pendingRow = rowDstOffset + issueIdx;
+        progress.pendingRows[issueBufferIdx] = rowDstOffset + issueIdx;
+        ++progress.outstanding;
         ++progress.issuedRows;
     }
 }
@@ -226,9 +226,10 @@ __aicore__ inline void DrainDispatchCopyBuffers(const TokenDispatchConfig& conte
                                                 const DispatchCopyProgress& progress)
 {
     uint32_t bufferCount = context.bufferConfig.bufferCount;
-    if (progress.pendingRow >= 0) {
+    for (uint32_t n = progress.outstanding; n != 0U; --n) {
+        const auto oldest = (progress.issuedRows - n) % bufferCount;
         StoreDispatchTokenAndMetaInfo<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
-            context, params, scratch, (progress.issuedRows - 1U) % bufferCount, progress.pendingRow);
+            context, params, scratch, oldest, progress.pendingRows[oldest]);
     }
     uint32_t used = progress.issuedRows < bufferCount ? progress.issuedRows : bufferCount;
     for (uint32_t bufferIdx = 0U; bufferIdx < used; ++bufferIdx) {
@@ -312,11 +313,11 @@ __aicore__ inline void FinishDispatchOwnedRows(const TokenDispatchConfig& contex
                                                                            progress);
     if (async != nullptr) {
         // 最后一行必须先真正提交，yield不是省略末行。metadata/行槽保持到下次复用。
-        if (progress.pendingRow >= 0) {
+        while (progress.outstanding) {
+            const auto oldest = (progress.issuedRows - progress.outstanding) % context.bufferConfig.bufferCount;
             StoreDispatchTokenAndMetaInfo<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
-                context, params, scratch, (progress.issuedRows - 1U) % context.bufferConfig.bufferCount,
-                progress.pendingRow);
-            progress.pendingRow = -1;
+                context, params, scratch, oldest, progress.pendingRows[oldest]);
+            --progress.outstanding;
         }
         async->expertIdx = expertIdx;
         async->completed = completed;

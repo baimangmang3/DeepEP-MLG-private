@@ -295,6 +295,7 @@ __aicore__ inline void publish(const Flow& f, Clock<Trace>& clock)
 
 struct Puller : PullLayout {
     uint32_t stages = 0, firstWave = 0, reported = 0;
+    bool singles = false;
     bool done = false;
     uint32_t blocks = 0, block = 0, preview = 0, stage = 0;
     uint32_t expert = 0, cursor = 0, limit = 0;
@@ -308,7 +309,10 @@ struct Puller : PullLayout {
 
     __aicore__ inline void init(const Flow& f)
     {
-        stages = slots(f.width(), Packed);
+        // The existing two 2-row slots hold four single rows. Reserve
+        // one data and scale stripe per event. No pairing while in this mode.
+        singles = !Packed && f.a.clamp < 0.0F && f.a.bs > 64U && f.a.bs <= 128U && f.a.world == 64U && f.width() == 7168U;
+        stages = singles ? 4U : slots(f.width(), Packed);
         firstWave = (routing::Owners + f.upCols() - 1U) / f.upCols();
         // Prime the address cache while sub0 is still counting routes.
         const uint32_t bytes = f.a.world * sizeof(uint64_t);
@@ -425,8 +429,8 @@ struct Puller : PullLayout {
         const uint32_t Width = f.inputBytes(), SF = f.width() / 32U;
         const uint32_t sfStride = (SF + 31U) & ~31U;
         auto* input = reinterpret_cast<__gm__ uint8_t*>(ub<volatile uint64_t>(Bases)[peer]) + Window::Input;
-        auto* data = ub<uint8_t>(Data) + Width * (2U * stage);
-        auto* scale = ub<uint8_t>(Scale) + sfStride * (2U * stage);
+        auto* data = ub<uint8_t>(Data) + Width * (singles ? stage : 2U * stage);
+        auto* scale = ub<uint8_t>(Scale) + sfStride * (singles ? stage : 2U * stage);
         constexpr auto load = asc_load_l2_cache_mode::NOTALLOC_KEEP;
         constexpr auto store = static_cast<asc_store_l2_cache_mode>(12);  // shared, write-through
         waitFlag<PIPE_MTE3, PIPE_MTE2>(stage);
@@ -474,7 +478,7 @@ struct Puller : PullLayout {
         uint32_t next = advance(pos);
         __gm__ uint64_t* other = nullptr;
         uint64_t b = 0;
-        if (block < firstWave && !head && cursor + routing::Owners < limit && next >= begin && next < end &&
+        if (!singles && block < firstWave && !head && cursor + routing::Owners < limit && next >= begin && next < end &&
             !(headsLive && next == begin)) {
             other = table + routing::address(peer, expert, next - begin, f.locals());
             b = asc_load_dev(other);
