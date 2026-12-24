@@ -78,6 +78,32 @@ def chunk_sizes(bs, capacity):
 
 
 @dataclass(frozen=True)
+class StepPlan:
+    """Local view of one EP step. Reuse only across layers of the same step."""
+    owner: object
+    local_bs: int
+    total: int
+    # (execution rows, local valid rows, first padding route in the cyclic table)
+    chunks: tuple
+
+
+def _plan(owner, lengths, rank, capacity, experts, topk):
+    if any(type(n) is not int or n < 0 for n in lengths):
+        raise ValueError("Every EP length must be a non-negative integer")
+    total = max(lengths)
+    start = 0
+    chunks = []
+    for size in chunk_sizes(total, capacity) if total else ():
+        valid = min(size, max(0, lengths[rank] - start))
+        # Build an exclusive prefix of missing rows *within this chunk*.
+        # Ranks that completed earlier still receive and return their expert work.
+        before = sum(size - min(size, max(0, n - start)) for n in lengths[:rank])
+        chunks.append((size, valid, before * topk % experts))
+        start += size
+    return StepPlan(owner, lengths[rank], total, tuple(chunks))
+
+
+@dataclass(frozen=True)
 class Layer:
     precision: str
     routed: tuple
@@ -87,14 +113,17 @@ class Layer:
 
 
 class MlgInference:
-    """One collective instance per precision. Use equal, nonempty padded BS across ranks."""
+    """One collective instance per precision. Enable auto_bs on all EP ranks for uneven rows."""
 
     def __init__(self, group, precision, *, capacity=256, experts=576, hidden=7168,
-                 intermediate=3072, topk=8, preweight=False, clamp=7.0):
+                 intermediate=3072, topk=8, preweight=False, clamp=7.0, auto_bs=False):
         import torch
         import math
         self.layout = ExpertLayout(group.size(), experts)
         self.rank = group.rank()
+        self._group = group
+        self._step_owner = object()
+        self.auto_bs = auto_bs
         self.precision = precision
         self.capacity = capacity
         self.clamp = float(clamp)
@@ -105,6 +134,8 @@ class MlgInference:
         if preweight and (precision != "A8W4" or topk > 8):
             raise ValueError("Pre-quantization weighting requires A8W4 and TopK <= 8")
         chunk_sizes(1, capacity)
+        if type(auto_bs) is not bool or not 1 <= topk <= experts:
+            raise ValueError("Expected boolean auto_bs and 1 <= topk <= experts")
         self.buffer = api.SymmBuffer(
             group, self.layout.physical_experts, capacity, topk, hidden, intermediate,
             num_shared_experts=1, mma_type=PRECISIONS[precision], activation="swiglu_soft_clamp",
@@ -112,8 +143,46 @@ class MlgInference:
         self._lookup = None
         if self.layout.physical_experts != experts:
             self._lookup = torch.tensor(self.layout.physical_ids(), device=self.buffer.x.device, dtype=torch.int32)
+        if auto_bs:
+            # Traverse by slot, then by destination. Omit EP128's dummy slots.
+            cycle = sorted(self.layout.physical_ids(), key=lambda i: (i % self.layout.slots, i))
+            repeats = 1 + (capacity * topk + experts - 1) // experts
+            self._padding = torch.tensor(cycle * repeats, device=self.buffer.x.device, dtype=torch.int32)
 
-    def prepare(self, bs):
+    def plan_step(self, local_bs, *, lengths=None):
+        """Agree on one step outside capture, or consume trusted EP-ordered CPU lengths."""
+        if not self.auto_bs:
+            raise ValueError("Enable auto_bs on the whole EP group to use plan_step")
+        if lengths is None:
+            if self.buffer._stream_is_capturing():
+                raise RuntimeError("Pass an EP step plan prepared before capture")
+            value = local_bs if type(local_bs) is int and 0 <= local_bs < 2**31 else -1
+            if isinstance(self._group, api.StoreGroup):
+                lengths = self._group.all_gather(value, "MLG step lengths")
+            else:
+                import torch
+                import torch.distributed as dist
+                device = self.buffer.x.device if dist.get_backend(self._group) != "gloo" else "cpu"
+                src = torch.tensor([value], device=device, dtype=torch.int32)
+                dst = src.new_empty(self.layout.ep)
+                gather = getattr(dist, "all_gather_single", None) or dist.all_gather_into_tensor
+                gather(dst, src, group=self._group)
+                lengths = dst.tolist()
+        if not isinstance(lengths, (tuple, list)) or len(lengths) != self.layout.ep:
+            raise ValueError("Supply one CPU integer per rank in EP group order")
+        plan = _plan(self._step_owner, tuple(lengths), self.rank, self.capacity, self.layout.experts, self.topk)
+        if type(local_bs) is not int or local_bs != plan.local_bs:
+            raise ValueError("Local BS disagrees with EP step lengths")
+        return plan
+
+    def prepare(self, bs, *, lengths=None):
+        if self.auto_bs:
+            step = self.plan_step(bs, lengths=lengths)
+            for n in dict.fromkeys(c[0] for c in step.chunks):
+                self.buffer.prepare(n)
+            return step
+        if lengths is not None:
+            raise ValueError("lengths requires auto_bs")
         for n in dict.fromkeys(chunk_sizes(bs, self.capacity)):
             self.buffer.prepare(n)
 
@@ -144,17 +213,27 @@ class MlgInference:
             shared_l1, shared_l2, activation="swiglu_soft_clamp", shared=True)
         return Layer(self.precision, routed, shared, self.layout, self.rank)
 
-    def forward(self, layer, x, x_sf, ids, gates, *, check=False, padded_bs=None):
+    def forward(self, layer, x, x_sf, ids, gates, *, check=False, padded_bs=None, step=None):
         """MXFP8 input, logical int32 IDs, FP32 gates. check=True synchronizes outside capture."""
         import torch
         b = self.buffer
         if (layer.precision, layer.layout, layer.rank) != (self.precision, self.layout, self.rank):
             raise ValueError("Layer does not match this EP rank and precision")
         bs = x.shape[0]
-        total = bs if padded_bs is None else padded_bs
-        if type(total) is not int or total < bs:
-            raise ValueError("padded_bs must cover the local input")
-        sizes = chunk_sizes(total, self.capacity)
+        if self.auto_bs:
+            if padded_bs is not None:
+                raise ValueError("Do not pass padded_bs in auto_bs mode")
+            if step is None:
+                step = self.plan_step(bs)
+            if not isinstance(step, StepPlan) or step.owner is not self._step_owner or step.local_bs != bs:
+                raise ValueError("Step plan must match this session and local BS")
+            total = step.total
+        else:
+            if step is not None:
+                raise ValueError("step requires auto_bs")
+            total = bs if padded_bs is None else padded_bs
+            if type(total) is not int or total < bs:
+                raise ValueError("padded_bs must cover the local input")
         for t, shape, dtype in ((x, (bs,self.hidden),torch.float8_e4m3fn),
                                 (x_sf, (bs,self.hidden//32),torch.float8_e8m0fnu),
                                 (ids, (bs,self.topk),torch.int32), (gates, (bs,self.topk),torch.float32)):
@@ -169,14 +248,20 @@ class MlgInference:
             collective_check(b.group, "MLG logical routes", problem, total)
         y = torch.empty((total,self.hidden), dtype=torch.bfloat16, device=x.device)
         start = 0
-        for n in sizes:
+        chunks = step.chunks if step is not None else (
+            (size, min(size, max(0, bs - i*self.capacity)), 0)
+            for i, size in enumerate(chunk_sizes(total, self.capacity))
+        )
+        for n, valid, offset in chunks:
             pos = slice(start, start+n)
-            valid = max(0, min(n, bs - start))
             if valid < n:
                 b.x[valid:n].view(torch.uint8).zero_()
                 b.x_sf[valid:n].view(torch.uint8).fill_(127)
-                pad_ids = (self._lookup[:self.topk] if self._lookup is not None else
-                           torch.arange(self.topk, device=x.device, dtype=torch.int32))
+                if step is not None:
+                    pad_ids = self._padding[offset:offset + (n-valid)*self.topk].view(n-valid, self.topk)
+                else:
+                    pad_ids = (self._lookup[:self.topk] if self._lookup is not None else
+                               torch.arange(self.topk, device=x.device, dtype=torch.int32))
                 b.topk_idx[valid:n].copy_(pad_ids.expand(n-valid, -1))
                 b.topk_weights[valid:n].zero_()
             routed_ids = ids[pos]
