@@ -24,7 +24,7 @@ __global__ __mix__(1, 2) void mega_moe_panel_kernel(
     static_assert(Four == MegaMoePanel::Packed);
     // Only the number of local output tokens is bounded. A hot expert
     // may still receive full M256 panels from every peer.
-    if constexpr (SingleOwner) __builtin_assume(bs > 0U && bs <= MegaMoePanel::Window::VectorCores);
+    if constexpr (SingleOwner) __builtin_assume(bs > 0U && bs <= MegaMoePanel::Window::MaxHeadRows);
     else __builtin_assume(bs > MegaMoePanel::Window::VectorCores && bs <= MegaMoePanel::Window::Rows);
     asc_init();
     util_set_ffts_config(ffts);
@@ -60,7 +60,8 @@ void LaunchPanelKernel(uint32_t blocks, uint32_t, void* stream, const MegaMoeOpt
     using MegaMoePanel::Window;
     if (blocks != Window::MatrixCores || !t.peerChannels || !t.bs || t.bs > Window::Rows)
         throw std::invalid_argument("Invalid panel launch");
-    if (Window::singleOwner(t.bs)) LaunchOwners<Four, Trace, true>(stream, t, ffts, io);
+    if (Window::useHeads(t.bs, !Four && t.clampLimit < 0.0F))
+        LaunchOwners<Four, Trace, true>(stream, t, ffts, io);
     else LaunchOwners<Four, Trace, false>(stream, t, ffts, io);
 }
 

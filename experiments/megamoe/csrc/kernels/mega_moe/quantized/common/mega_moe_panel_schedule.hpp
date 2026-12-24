@@ -260,7 +260,11 @@ struct Schedule {
                 // Cover the next G2 turn, then keep two G1 panels ahead.
                 const uint32_t last = down + step < downEnd ? down + step : downEnd;
                 const uint32_t required = (last + d - 1U) / d;
-                if (up < upEnd && (down >= downEnd || up < u * (required + 2U))) {
+                // Advance only the final MLG up turn. All three consumers derive
+                // this order from the same sealed count, never a local ready bit.
+                const bool finishUp = !Packed && f.a.clamp < 0.0F && f.a.bs > 64U && f.a.bs <= 128U &&
+                                      up + step >= upEnd && up < u * (required + 3U);
+                if (up < upEnd && (down >= downEnd || up < u * (required + 2U) || finishUp)) {
                     first = true;
                     shared = false;
                     count = upEnd;

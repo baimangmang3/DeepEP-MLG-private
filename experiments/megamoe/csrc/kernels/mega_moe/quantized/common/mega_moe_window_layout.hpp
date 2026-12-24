@@ -36,6 +36,14 @@ struct Window {
 
     MEGAMOE_WINDOW_FN bool singleOwner(uint32_t bs) { return bs <= VectorCores; }
 
+    // A head ticket stores the source's count in seven bits. Token
+    // ownership in reduce() is independent of the dispatch record format.
+    static constexpr uint32_t MaxHeadRows = 127U;
+    MEGAMOE_WINDOW_FN bool useHeads(uint32_t bs, bool softA8)
+    {
+        return singleOwner(bs) || (softA8 && bs <= MaxHeadRows);
+    }
+
     MEGAMOE_WINDOW_FN bool validGroup(int64_t world, int64_t local)
     {
         return world >= 2 && world <= Peers && (world <= 8 || world % 8 == 0) &&

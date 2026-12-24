@@ -65,7 +65,7 @@ __simt_callee__ __aicore__ inline uint32_t traversal(uint32_t n, uint32_t votes,
 // a retired head. A consumer always clears its slot before bank reuse.
 constexpr uint32_t CountBits = 7U;
 constexpr uint32_t HeadMask = ~((1U << (IndexBits + CountBits)) - 1U);
-static_assert(Window::VectorCores < (1U << CountBits));
+static_assert(Window::MaxHeadRows < (1U << CountBits));
 
 constexpr __aicore__ __attribute__((always_inline)) uint32_t headTag(uint32_t epoch)
 {
@@ -124,7 +124,9 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* 
                                                                 uint32_t items, uint32_t rank, uint32_t core,
                                                                 uint32_t epoch, uint32_t local, uint32_t world)
 {
-    constexpr uint32_t Pitch = (Short ? Window::VectorCores : Window::Rows) + 1U;
+    // An odd pitch avoids bank aliasing for adjacent buckets.
+    constexpr uint32_t ShortPitch = Packed ? Window::VectorCores + 1U : Window::MaxHeadRows + 2U;
+    constexpr uint32_t Pitch = Short ? ShortPitch : Window::Rows + 1U;
     constexpr uint32_t MaxBuckets = Buckets;
     static_assert(MaxBuckets <= Threads && MaxBuckets * Owners >= Window::MaxExperts);
     const uint32_t experts = world * local;
@@ -455,7 +457,8 @@ struct Puller : PullLayout {
         const uint32_t peer = locate(f, begin, end);
         const uint32_t ordinal = pos - begin;
         auto* table = routing::list(f.a.window, f.epoch);
-        const bool head = Window::singleOwner(f.a.bs) && !ordinal;
+        const bool headsLive = Window::useHeads(f.a.bs, !Packed && f.a.clamp < 0.0F);
+        const bool head = headsLive && !ordinal;
         auto* heads = reinterpret_cast<__gm__ uint64_t*>(f.a.window + routing::headOffset(f.epoch));
         auto* ptr = head ? heads + peer * f.locals() + expert
                          : table + routing::address(peer, expert, ordinal, f.locals());
@@ -472,7 +475,7 @@ struct Puller : PullLayout {
         __gm__ uint64_t* other = nullptr;
         uint64_t b = 0;
         if (block < firstWave && !head && cursor + routing::Owners < limit && next >= begin && next < end &&
-            !(Window::singleOwner(f.a.bs) && next == begin)) {
+            !(headsLive && next == begin)) {
             other = table + routing::address(peer, expert, next - begin, f.locals());
             b = asc_load_dev(other);
             const uint32_t second = (static_cast<uint32_t>(b) & routing::Mask) / f.routesN();
