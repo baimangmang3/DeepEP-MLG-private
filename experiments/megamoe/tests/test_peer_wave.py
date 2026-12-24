@@ -442,3 +442,62 @@ def test_ll_pads_gate_up_and_down_as_one_layer(monkeypatch, packed):
     for actual, expected in zip(convert(False), convert(True)):
         assert actual.dtype == expected.dtype
         assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+
+@pytest.mark.parametrize("ep", [8, 16, 32, 64, 128])
+def test_mlg_dual_capacity(peer, backend, monkeypatch, ep):
+    """One shared heap, two protocol regions. EP128 remains Wave-only."""
+    dist, ext = backend.dist, backend.ext
+    pg = dist.ProcessGroup()
+    pg.size, pg.rank = lambda: ep, lambda: 0
+    pg._get_backend = lambda device: SimpleNamespace(get_hccl_comm_name=lambda rank: "mlg")
+    dist.get_world_size = lambda group: group.size()
+    dist.is_initialized = lambda: True
+    dist.get_backend = lambda group: "hccl"
+    dist.all_gather_object = lambda rows, value, **kw: rows.__setitem__(slice(None), [value] * len(rows))
+    ext.ll_device_supported = lambda: True
+    backend.buffer._runtime.stream.synchronize = lambda: None
+    ext.buffer_size = lambda *args, **kw: (262 if kw.get("native_ll") else 488) << 20
+    ext.max_workspace_bytes = lambda *args, **kw: 8192 if kw.get("native_ll") else 16384
+    monkeypatch.setattr(type(backend.buffer.x), "data_ptr", lambda t: t.data.ctypes.data, raising=False)
+    ext._WaveWindow = lambda *args: SimpleNamespace(
+        channels=42, target=lambda: b"x", post=lambda *a: None, finish=lambda: None,
+        input=lambda data, scale: data, close=lambda: None)
+    calls = []
+    orig = ext.Plan
+
+    def plan(x, *args, **kw):
+        calls.append((len(x.data), args[4], args[9], args[10], kw.get("ll_channels")))
+        return orig(x, *args)
+
+    ext.Plan = plan
+    buf = api.SymmBuffer(pg, 576 if ep <= 64 else 640, 4096, 8, 7168, 3072, 1, "fp8xfp4",
+                         activation="swiglu_soft_clamp", ranks_per_node=8,
+                         route_weight_before_quant=True, _mlg_dual=True)
+    try:
+        assert buf.x.shape[0] == 4096
+        assert buf._shared_workspace.shape == (16384,)
+        if ep == 128:
+            assert not buf.uses_ll and buf._ll_inputs is None
+            return
+        assert buf.uses_ll and buf._ll_inputs[0].shape == (1024, 7168)
+        for n in [96, 1024, 1025, 4096, 96]:
+            buf._prepare(n, capturing=False, call_backend="mte")
+            assert buf._plan.workspace_tensor is buf._shared_workspace
+        assert calls == [
+            (96, 1024, 4096, 262 << 20, 42),
+            (1024, 1024, 4096, 262 << 20, 42),
+            (1025, 4096, 4096 + (262 << 20), 488 << 20, None),
+            (4096, 4096, 4096 + (262 << 20), 488 << 20, None),
+        ]
+    finally:
+        buf.destroy()
+
+
+def test_mlg_dual_combined_limit():
+    def size(*args, **kw):
+        return (262 if kw.get("native_ll") else args[2]) << 20
+
+    ext = SimpleNamespace(buffer_size=size)
+    assert api._mlg_windows_fit(ext, 32, 18, 762, 8, 7168)
+    assert not api._mlg_windows_fit(ext, 32, 18, 763, 8, 7168)

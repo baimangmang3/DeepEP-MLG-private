@@ -139,7 +139,7 @@ class MlgInference:
         self.buffer = api.SymmBuffer(
             group, self.layout.physical_experts, capacity, topk, hidden, intermediate,
             num_shared_experts=1, mma_type=PRECISIONS[precision], activation="swiglu_soft_clamp",
-            ranks_per_node=8, route_weight_before_quant=preweight)
+            ranks_per_node=8, route_weight_before_quant=preweight, _mlg_dual=True)
         self._lookup = None
         if self.layout.physical_experts != experts:
             self._lookup = torch.tensor(self.layout.physical_ids(), device=self.buffer.x.device, dtype=torch.int32)
@@ -178,13 +178,19 @@ class MlgInference:
     def prepare(self, bs, *, lengths=None):
         if self.auto_bs:
             step = self.plan_step(bs, lengths=lengths)
-            for n in dict.fromkeys(c[0] for c in step.chunks):
-                self.buffer.prepare(n)
-            return step
-        if lengths is not None:
-            raise ValueError("lengths requires auto_bs")
-        for n in dict.fromkeys(chunk_sizes(bs, self.capacity)):
-            self.buffer.prepare(n)
+            total = step.total
+            sizes = (c[0] for c in step.chunks)
+        else:
+            if lengths is not None:
+                raise ValueError("lengths requires auto_bs")
+            step, total, sizes = None, bs, chunk_sizes(bs, self.capacity)
+        b = self.buffer
+        for n in dict.fromkeys(sizes):
+            if getattr(b, "_ll_inputs", None) is not None and total > b._ll_rows:
+                b.prepare(n, _wave_only=True)
+            else:
+                b.prepare(n)
+        return step
 
     def prepare_layer(self, l1, l2, shared_l1, shared_l2):
         import torch
@@ -252,11 +258,16 @@ class MlgInference:
             (size, min(size, max(0, bs - i*self.capacity)), 0)
             for i, size in enumerate(chunk_sizes(total, self.capacity))
         )
+        # Use the EP-wide execution length, never the local number of valid
+        # rows. A short tail of a large step stays on the same Wave path.
+        registered = getattr(b, "_ll_inputs", None)
+        short = registered is not None and total <= b._ll_rows
+        data, scales = registered if short else (b.x, b.x_sf)
         for n, valid, offset in chunks:
             pos = slice(start, start+n)
             if valid < n:
-                b.x[valid:n].view(torch.uint8).zero_()
-                b.x_sf[valid:n].view(torch.uint8).fill_(127)
+                data[valid:n].view(torch.uint8).zero_()
+                scales[valid:n].view(torch.uint8).fill_(127)
                 if step is not None:
                     pad_ids = self._padding[offset:offset + (n-valid)*self.topk].view(n-valid, self.topk)
                 else:
@@ -270,10 +281,15 @@ class MlgInference:
             if valid:
                 b.topk_idx[:valid].copy_(routed_ids)
                 b.topk_weights[:valid].copy_(gates[pos])
-                b.x[:valid].copy_(x[pos])
-                b.x_sf[:valid].copy_(x_sf[pos])
-            api.fp8_fp4_mega_moe(y[pos], *layer.routed, b, *layer.shared,
-                                activation="swiglu_soft_clamp", activation_clamp=self.clamp)
+                data[:valid].copy_(x[pos])
+                scales[:valid].copy_(x_sf[pos])
+            if short:
+                api._run((data[:n], scales[:n]), b.topk_idx[:n], b.topk_weights[:n], *layer.routed, b,
+                         shared_l1_weights=layer.shared[0], shared_l2_weights=layer.shared[1],
+                         out=y[pos], activation_clamp=self.clamp, soft_clamp=True)
+            else:
+                api.fp8_fp4_mega_moe(y[pos], *layer.routed, b, *layer.shared,
+                                    activation="swiglu_soft_clamp", activation_clamp=self.clamp)
             start += n
         return y[:bs]
 

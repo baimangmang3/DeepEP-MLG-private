@@ -1,6 +1,6 @@
 # Hybrid V1 模型接入与动态 BS 验证
 
-开发分支 `mlg` 保留 Hybrid V1 双缓冲内核（`3899c94`），在 `a11718f` 上加入不同 rank 的 BS 自动对齐。私仓 `main` 是 [Ascend/DeepEP](https://github.com/Ascend/DeepEP) 上游快照，便于后续对照。开发分支沿用以下 PR 的历史版本。
+本版基于 `mlg` 的 `dec5c3d`，保留 Hybrid V1 双缓冲内核（`3899c94`）和不同 rank 的 BS 自动对齐。大容量 MLG 会话可按步切换 LL 和 Wave。`main` 是 [Ascend/DeepEP](https://github.com/Ascend/DeepEP) 上游快照，便于后续对照。开发分支沿用以下 PR 的历史版本。
 
 本版基于 [Ascend/DeepEP PR #13](https://github.com/Ascend/DeepEP/pull/13) 的 `f19a3230f516ba226e03f1781dd313a99b63b824`。保留 Hybrid LL 的分发、面板流水、回传及普通 Wave 路径。与原生 MLG `1c70722` 分支独立，不叠加 TileLang 试验。先做同模型对照，暂不替换服务。
 
@@ -17,6 +17,8 @@ import inspect
 from deep_ep_experimental.megamoe.mlg_inference import MlgInference
 print(inspect.getfile(MlgInference))
 assert "auto_bs" in inspect.signature(MlgInference).parameters
+from deep_ep_experimental.megamoe import api
+assert "_mlg_dual" in inspect.signature(api.SymmBuffer).parameters
 PY
 ```
 
@@ -30,7 +32,8 @@ PY
 from deep_ep_experimental.megamoe.mlg_inference import MlgInference
 
 # 各 rank 按相同顺序初始化。在图外完成权重准备和实际前向预热。
-moe = MlgInference(ep_group, "A8W4", capacity=256, preweight=True, clamp=7.0, auto_bs=True)
+# 同进程兼顾长短请求时，先确认最大容量的工作区可分配。只做短 Decode 可选 256。
+moe = MlgInference(ep_group, "A8W4", capacity=4096, preweight=True, clamp=7.0, auto_bs=True)
 local_ids = moe.layout.local_expert_ids(ep_group.rank())
 layer = moe.prepare_layer(w1_pair, w2_pair, shared_w1_pair, shared_w2_pair)
 # 每步图外收集一次。输入只含本卡有效行，空 rank 也执行相同调用。
@@ -54,7 +57,7 @@ moe.destroy()
 - 图捕获前完成长度收集和预热，捕获时显式传入 `step` 并关闭 `check`。全组长度向量变化时重建计划，静态图须重新匹配或捕获。不可仅以本卡 BS 或最大 BS 缓存计划。动态图整网尚未验证。
 - 原调用方式默认 `auto_bs=False`。等长时直接前向，不等长时显式传入一致的 `padded_bs`。自动模式禁止传入 `padded_bs`。
 
-### 动态 BS 回归范围
+### dec5c3d 历史动态 BS 回归范围（未解耦容量）
 
 A8W4 前乘，H7168、I3072、TopK8、576 路由专家、1 个共享专家。每组交替分配两档行数，覆盖 93/104、104/93、93/96、0/104、全空、255/256、256/257、0/257、随机及热专家等。有效输出与手工补齐对照逐元素一致，另以每个非空 rank 的固定首行对照 CPU。表中误差为抽样相对 L2 最大值。路径列为非空步最后一次调用的上报值。
 
@@ -67,12 +70,40 @@ A8W4 前乘，H7168、I3072、TopK8、576 路由专家、1 个共享专家。每
 
 4096 容量另测了 1024/2048、2047/4096 和回切 93/104。主机测试 `test_mlg_hybrid.py` 和 `test_mlg_uneven.py` 共 58 项通过。动态 BS 在 EP64 未上板，EP128 只做主机白盒。A8W8 在 EP32 等长 BS96 的首组 CPU 对照失败，尚未完成不等长验证。未测动态 BS 的时延、降频或整网吞吐。下文 219.7045 µs 仅为历史等长结果。
 
-## 路径选择与容量
+## 大容量 MLG 会话的路径选择
 
-- A8W4 前乘、每次调用组内对齐行数、EP8/16/32/64、capacity ≤1024 才可申请本候选 LL。设置 DEEPEP_MEGAMOE_BACKEND=auto。跨机每机 8 卡，须满足设备、UDMA、HCCL 组与 rank 顺序及资源要求，使用 DEEPEP_MEGAMOE_RESOURCE_MODE=dedicated。单机还受上游后端选择影响。强制 mte 会禁用 LL，可作同代码 Wave 对照。
-- 建议 Decode 使用 capacity=256。设置 4096 即使实际 BS96 也走 Wave。超容量的正 BS 会按相同分块调用，如 4096/256 是 16 次。Prefill 可另建 Wave 会话，按显存选择容量。EP64 A8W4 前乘 capacity=4096 的工作区上界约 72.9 GiB/卡，另有模型、通信及缓存开销。容量检查不代表可分配。
-- uses_ll 表示窗口已注册，last_launched_ll 仅代表最后一次实际调用。逐档单块复核并核对 profiler 内核，不能用窗口状态代替命中。LL 不满足条件时检查 Wave 路径，注册或初始化错误需直接排查。
+模型继续通过 `MlgInference.prepare_layer` 和 `MlgInference.forward` 使用同一个实例。两条路径共享工作流、计算工作区及同一层的准备权重。通信区、输入地址和执行计划按路径区分。模型无需切换 buffer。不要绕开封装直接写大容量 `buffer.x` 并期望命中 LL，该地址属于 Wave。
+
+- `capacity > 1024` 且双窗口可用时，按整个 EP 组本步对齐行数选路。自动模式取全组最大行数，手动模式取约定的 `padded_bs`。1 至 1024 行尝试 LL，超过 1024 行走 Wave。超过容量时整步的所有块均走 Wave，包括不足 1024 行的尾块。全空步不发内核，请勿读取上次调用的路径作判断。
+- `capacity ≤ 1024` 沿用旧版逐块选择。例如 4096/256 分 16 次调用。纯 Decode 负载仍建议按显存和实际 BS 选择较小容量。
+- LL 需要 A8W4 路由、单个 FP8 共享专家、激活量化前乘、H7168、I3072、576 个路由专家、TopK8 和 EP8/16/32/64。使用 `DEEPEP_MEGAMOE_BACKEND=auto`。跨机每机 8 卡，需 UDMA、匹配的 HCCL 组及 rank 顺序，建议 `DEEPEP_MEGAMOE_RESOURCE_MODE=dedicated`。单机仍检查后端和硬件能力。强制 `mte` 禁用 LL。切勿为了 LL 改动模型乘权语义。
+- 设备支持两条路径时，4096 容量的 LL 与 Wave 通信区分别为 262、488 MiB。两个分区合计超过 1 GiB 时，若独立 Wave 可用，保留整容量 Wave。8192 容量已在主机测算超过双窗口上限。双窗口不会把两份工作区相加，按两者最大值预分配。4096 容量每卡工作区 EP8/16/32/64 分别约 9.31/18.39/36.56/72.91 GiB，另计模型、通信、面板权重缓存与运行时。容量查询不保证整网能分配。
+- `uses_ll` 表示 LL 窗口已注册。非空前向后用 `last_launched_ll` 和 `flash_schedule["uses_ll"]` 检查最新调用。LL 和 Wave 均可能显示 `mte_optimized`。两条路径都须按实际形状在图外预热。权重转换不兼容可能触发全组回退，也可能报告错误。
 - EP128 仅白盒，Decode BS≤2048。每机 36 个真实专家，前四卡各 5 个、后四卡各 4 个。每卡补齐 5 个物理槽，共 640 槽。封装映射逻辑 ID，填充槽不参与路由。不要将 640 当作模型逻辑专家总数，也不要用普通 576 等分 benchmark 验证此档。
+
+### 本版验证
+
+主机测试 198 项通过，包括双窗口容量检查、不同路径计划选择和缓存复用。EP8/16/64 仅复核新逻辑的主机分支，EP128 仅白盒验证保持 Wave。尚未验证本版整网、图重放和降频。A8W8 仍有历史精度问题。
+
+EP32 四机实测使用 PyTorch 2.13.0，A8W4 前乘、FP8 共享，`auto_bs=True`，同一会话 `capacity=4096`。共 25 步 × 32 rank。20 步 LL、4 步 Wave、1 步全空。检查了逐卡输出与显式补齐对照、无计划重复执行、固定首行 CPU 参考、工作区指针和设备计划。有效行与同路径显式补齐逐元素一致，抽样相对 L2 最大值 0.1725%。没有检测到共卡。
+
+| 各卡交替行数 | 本步路径 |
+|---|---|
+| 93/104、0/104、1023/1024 | LL |
+| 1024/1025、0/1025、2047/4096 | Wave |
+| 0/4097 | Wave 分两块，尾块 1 行 |
+| 回切 96/96 | LL，32 卡结果摘要与首次一致 |
+
+### EP32 同会话内核时延
+
+同一组权重、路由、前乘和补齐后的 FP8 数据，用大输入区调用 Wave，与模型封装选出的 LL 对照。两档均为 `capacity=4096`。按 Wave、LL、LL、Wave 顺序，每块预热 10 次、测 30 次，timer 关闭，清 L2 且跨卡对齐。每次取 32 卡最大内核时延，每路径 60 点。表中单位为 µs。
+
+| 各卡有效行数 | Wave P50 / P95 | LL P50 / P95 | P50 降幅 |
+|---|---|---|---|
+| 96 | 349.390 / 351.863 | 284.588 / 287.224 | 18.55% |
+| 93/104 交替 | 351.432 / 353.512 | 316.744 / 320.631 | 9.87% |
+
+两组的 Wave 和 LL 输出比较相对 L2 均为零。各卡 profiler 内核名分别为 `mega_moe_optimized_kernel` 和 `mega_moe_panel_kernel`。仅统计设备内核，不含长度交换、Python 封装、输入准备、权重预热或整网开销。这组数据不能替代 EP64 验收。
 
 ## 原适配版的离线验证
 

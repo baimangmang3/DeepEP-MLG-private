@@ -104,6 +104,16 @@ def _check_shared_fp8_weight_format(weight, name):
         )
 
 
+# Registered panel input rows (MegaMoePanel::Window::Rows).
+_MLG_LL_ROWS = 1024
+
+
+def _mlg_windows_fit(ext, world, local_experts, capacity, topk, hidden):
+    ll = ext.buffer_size(world, local_experts, _MLG_LL_ROWS, topk, hidden, True, native_ll=True)
+    wave = ext.buffer_size(world, local_experts, capacity, topk, hidden, True)
+    return ll + wave <= 1 << 30  # Session::kMegaMoeCapacityLimit
+
+
 class SymmBuffer:
     """Collective resource owner. All ranks construct/call/destroy in the same order.
 
@@ -117,6 +127,7 @@ class SymmBuffer:
 
     _ll_view = False
     _ll_heap_offset = 0
+    _ll_inputs = None
 
     @staticmethod
     def mixed_ll(group, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
@@ -155,6 +166,7 @@ class SymmBuffer:
         save_dispatched_x: bool = True,
         route_weight_before_quant: bool = False,
         variable_token_counts: bool = False,
+        _mlg_dual: bool = False,
     ):
         import torch
         import torch.distributed as dist
@@ -168,6 +180,7 @@ class SymmBuffer:
         urma_clos = False
         session_backend = "mte"
         use_ll = False
+        ll_rows = num_max_tokens_per_rank
         fallback_bytes = 0
         error = None
         try:
@@ -195,11 +208,17 @@ class SymmBuffer:
             )
             if route_weight_before_quant and (activation == "swiglu" or mlg_soft_ll):
                 local = ranks_per_node or int(os.environ.get("LOCAL_WORLD_SIZE") or 0)
+                if _mlg_dual and mlg_soft_ll and not self._ll_view:
+                    ll_rows = min(num_max_tokens_per_rank, _MLG_LL_ROWS)
                 use_ll = ll_eligible(
                     size, local, num_experts, num_shared_experts, hidden, intermediate_hidden,
-                    num_topk, num_max_tokens_per_rank, mma_type, route_weight_before_quant,
+                    num_topk, ll_rows, mma_type, route_weight_before_quant,
                     variable_token_counts, need_grad,
                 ) and (size <= 8 or _matching_hccl(dist, group) is not None)
+                if use_ll and ll_rows < num_max_tokens_per_rank:
+                    # Agree before layout selection. Keep Wave when adding LL exceeds the heap.
+                    use_ll = mte_config_supported(*shape) and _mlg_windows_fit(
+                        _extension(), size, num_experts // size, num_max_tokens_per_rank, num_topk, hidden)
                 if use_ll:
                     ranks_per_node = local
             if bf16:
@@ -319,7 +338,8 @@ class SymmBuffer:
                            or activation == "swiglu_soft_clamp" or (mma_type == "fp8xfp8" and num_shared_experts == 1))
                 try:
                     mte_symm_bytes = int(
-                        ext.buffer_size(size, num_experts // size, num_max_tokens_per_rank, num_topk, hidden, req_opt,
+                        ext.buffer_size(size, num_experts // size, ll_rows if use_ll else num_max_tokens_per_rank,
+                                        num_topk, hidden, req_opt,
                                         **a4_size,
                                         **({"native_ll": True} if use_ll else {}))
                     )
@@ -373,6 +393,7 @@ class SymmBuffer:
         self._urma_clos = urma_clos
         self._session_backend = session_backend
         self._use_ll = use_ll
+        self._ll_rows = ll_rows if use_ll else 0
         self._mlg_soft_ll = use_ll and mlg_soft_ll
         self._fallback_bytes = fallback_bytes
         self._agreed_ll = None
@@ -398,14 +419,14 @@ class SymmBuffer:
         try:
             self.allocate_inputs()
             if not bf16 and not urma_capable and hasattr(ext, "max_workspace_bytes"):
-                ws_bytes = int(
-                    ext.max_workspace_bytes(
+                def workspace_bytes(rows, panel):
+                    return int(ext.max_workspace_bytes(
                         hidden,
                         intermediate_hidden,
                         num_topk,
                         num_experts // size,
                         size,
-                        num_max_tokens_per_rank,
+                        rows,
                         mma_type in ("fp8xfp4", "fp4xfp4"),
                         num_shared_experts,
                         ranks_per_node,
@@ -414,9 +435,13 @@ class SymmBuffer:
                         False,
                         0,
                         **({"is_a4w4": True} if mma_type == "fp4xfp4" else {}),
-                        **({"native_ll": True} if use_ll else {}),
-                    )
-                )
+                        **({"native_ll": True} if panel else {}),
+                    ))
+
+                ws_bytes = workspace_bytes(num_max_tokens_per_rank, use_ll and ll_rows == num_max_tokens_per_rank)
+                if use_ll and ll_rows < num_max_tokens_per_rank:
+                    # Both paths execute serially on runtime.stream.
+                    ws_bytes = max(ws_bytes, workspace_bytes(ll_rows, True))
                 if ws_bytes > 0:
                     self._shared_workspace = torch.empty((ws_bytes,), dtype=torch.uint8, device=self._device)
         except Exception as failure:
@@ -531,6 +556,8 @@ class SymmBuffer:
         def finish():
             lane.finish()
             data, scale = (self.x_fp4, self.x_fp4_sf) if packed else (self.x, self.x_sf)
+            if self._ll_rows < self.num_max_tokens_per_rank:
+                data, scale = data[:self._ll_rows], scale[:self._ll_rows]
             x, sf = lane.input(data, False), lane.input(scale, True)
             return x, sf, (x.data_ptr(), sf.data_ptr()), lane.channels
 
@@ -563,6 +590,8 @@ class SymmBuffer:
         self._wire_pair = wire
         if packed:
             self.x_fp4, self.x_fp4_sf = x, sf
+        elif self._ll_rows < self.num_max_tokens_per_rank:
+            self._ll_inputs = (x, sf)
         else:
             self.x, self.x_sf = x, sf
 
@@ -591,6 +620,7 @@ class SymmBuffer:
         lane.close()
         self._registered = None
         self._wire_pair = None
+        self._ll_inputs = None
         self._ll_channels = None
 
     def mhc_outputs(self, num_tokens, *, use_a4=None):
@@ -661,6 +691,8 @@ class SymmBuffer:
             raw_urma_clos = os.environ.get("DEEPEP_MEGAMOE_URMA_CLOS", "").strip()
             if raw_urma_clos not in ("", "0", "1") or (raw_urma_clos == "1") != getattr(self, "_urma_clos", False):
                 raise ValueError("DEEPEP_MEGAMOE_URMA_CLOS changed after SymmBuffer initialization")
+        if self._ll_inputs is not None and bs > self._ll_rows:
+            fallback = True
         plan_key = (bs, call_backend, force_s0_mte, fallback)
         default_key = call_backend == "mte" and not force_s0_mte and not fallback
         if self._plan_key == plan_key and self._plan is not None:
@@ -737,6 +769,8 @@ class SymmBuffer:
             if self.mma_type == "fp4xfp4":
                 extra_kwargs["is_a4w4"] = True
             if self.uses_ll and not fallback:
+                if self._ll_inputs is not None:
+                    plan_max_tokens = self._ll_rows
                 extra_kwargs["ll_channels"] = self._ll_channels
             if call_backend == "urma":
                 extra_kwargs["backend"] = call_backend
@@ -788,7 +822,7 @@ class SymmBuffer:
         if capturing and default_key:
             self._graph_plans[bs] = self._plan
 
-    def prepare(self, bs: int) -> SymmBuffer:
+    def prepare(self, bs: int, *, _wave_only=False) -> SymmBuffer:
         """Collectively prepare/reuse one BS before timing; all ranks must call together."""
         error = None
         with self._lock:
@@ -798,6 +832,8 @@ class SymmBuffer:
             except Exception as failure:
                 error = str(failure)
             signature = (self.mma_type, bs) if self._ll_view else bs
+            if self._ll_inputs is not None:
+                signature = (bs, _wave_only)
             collective_check(self.group, "prepare", error, None if self.variable_token_counts else signature)
             try:
                 runtime = self._runtime
@@ -807,7 +843,7 @@ class SymmBuffer:
                 else:
                     runtime.stream.wait_stream(npu_api().current_stream(runtime.device))
                     with npu_api().stream(runtime.stream):
-                        self._prepare(bs)
+                        self._prepare(bs, fallback=_wave_only and self._ll_inputs is not None)
             except Exception as failure:
                 error = str(failure)
             stage = "prepare complete" if self.variable_token_counts else f"prepare BS={bs}"
@@ -1502,6 +1538,11 @@ def _run(
             if pair is not None and not isinstance(pair, _NativeNDPair):
                 raise ValueError("A4W4 requires transform_weights_for_mega_moe(..., layout='a4w4_nd')")
     data, scales = _pair(x, "x") if isinstance(x, tuple) else (x, None)
+    if ll and getattr(b, "_ll_inputs", None) is not None:
+        # A large step, including any short tail, owns the Wave input.
+        # Do not let Wave calls participate in LL weight negotiation.
+        ll = (data.shape[0] <= b._ll_rows and scales is not None
+              and (data.data_ptr(), scales.data_ptr()) == b._wire_pair)
     real_torch = hasattr(torch, "Tensor") and isinstance(getattr(torch, "Tensor", None), type)
     if (
         real_torch
