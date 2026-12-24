@@ -7,7 +7,8 @@ from deep_ep_experimental.megamoe import api
 from deep_ep_experimental.megamoe.mlg_inference import Layer, MlgInference
 
 
-def test_consecutive_ll_staging(monkeypatch):
+@pytest.mark.parametrize("separate,uses_ll", [(False, False), (False, True), (True, True)])
+def test_consecutive_ll_staging(monkeypatch, separate, uses_ll):
     torch = pytest.importorskip("torch")
     if not hasattr(torch, "float8_e8m0fnu"):
         pytest.skip("Requires E8M0 dtype")
@@ -18,7 +19,8 @@ def test_consecutive_ll_staging(monkeypatch):
     group = SimpleNamespace(size=lambda: 8, rank=lambda: 2)
     data = torch.zeros(8, 7168, dtype=torch.uint8).view(torch.float8_e4m3fn)
     sf = torch.zeros(8, 224, dtype=torch.uint8).view(torch.float8_e8m0fnu)
-    buf = SimpleNamespace(x=data, x_sf=sf, _ll_inputs=(data, sf), _ll_rows=8,
+    buf = SimpleNamespace(x=data, x_sf=sf, _ll_inputs=(data, sf) if separate else None,
+                          _ll_rows=8 if uses_ll else 0, uses_ll=uses_ll,
                           topk_idx=torch.empty(8, 8, dtype=torch.int32),
                           topk_weights=torch.empty(8, 8), prepare=lambda n: None, destroy=lambda: None)
     monkeypatch.setattr(api, "SymmBuffer", lambda *a, **kw: buf)
@@ -34,6 +36,13 @@ def test_consecutive_ll_staging(monkeypatch):
         kw["out"].zero_()
 
     monkeypatch.setattr(api, "_run", kernel)
+
+    def buffered(y, w1, w2, b, *args, **kwargs):
+        assert not separate and b is buf
+        n = y.shape[0]
+        kernel((b.x[:n], b.x_sf[:n]), b.topk_idx[:n], b.topk_weights[:n], out=y)
+
+    monkeypatch.setattr(api, "fp8_fp4_mega_moe", buffered)
     ids = torch.arange(8, dtype=torch.int32).expand(3, -1)
     args = (data[:3].clone(), sf[:3].clone(), ids)
 
@@ -48,7 +57,8 @@ def test_consecutive_ll_staging(monkeypatch):
     before = buf.topk_idx._version
     weight = 2.0
     run(p)
-    assert buf.topk_idx._version == before + 1  # valid rows only
+    # Wave must rewrite both valid rows and the zero-gate tail.
+    assert buf.topk_idx._version == before + (1 if uses_ll else 2)
     q = session.plan_step(3, lengths=[4, 4, 3, 4]*2)
     run(q)
     buf.topk_idx = torch.full_like(buf.topk_idx, -1)

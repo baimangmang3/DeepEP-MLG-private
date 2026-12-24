@@ -65,6 +65,7 @@ def contract(config, world, bs, input_kind, routing, check_tokens):
                  and (model["hidden"], model["intermediate_hidden"], model["num_topk"], model["num_shared_experts"])
                  == (7168, 3072, 8, 1)
                  and ((world in (8, 16, 32, 64) and model["num_experts"] == 576)
+                      or (world == 32 and model["num_experts"] == 288)
                       or (world == 128 and model["num_experts"] == 640)))
     if (soft and clamp is None) or (clamp is not None and (not math.isfinite(clamp) or clamp <= 0)):
         raise ValueError("Invalid SwiGLU clamp")

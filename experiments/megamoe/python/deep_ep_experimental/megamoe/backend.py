@@ -196,8 +196,9 @@ def select_call_backend(
 def mlg_ll_shape(world, experts, topk, hidden, intermediate, shared, mma):
     # Keep soft-clamp LL opt-in restricted to the physical MLG expert grid.
     # HCCL order, registration, capacity and fixed rows are checked by ll_eligible.
-    return (world in (8, 16, 32, 64) and mma == "fp8xfp4"
-            and (experts, topk, hidden, intermediate, shared) == (576, 8, 7168, 3072, 1))
+    grid = (world in (8, 16, 32, 64) and experts == 576) or (world == 32 and experts == 288)
+    return (grid and mma == "fp8xfp4"
+            and (topk, hidden, intermediate, shared) == (8, 7168, 3072, 1))
 
 
 def _ll_geometry(world, per_host, experts, shared, width, inner, topk, capacity, mma, pre, variable, training):

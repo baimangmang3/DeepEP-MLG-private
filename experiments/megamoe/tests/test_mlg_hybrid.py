@@ -39,6 +39,18 @@ def test_grid_and_capacity(world, monkeypatch):
     assert golden.contract(policy, world, 96, "fp8", "balanced", 0)["numerical_contract"] == "mlg_bf16_before_route_v1"
 
 
+def test_ep32_nine_local_experts():
+    layout = ExpertLayout(32, 288)
+    assert layout.slots == 9 and layout.physical_ids() == tuple(range(288))
+    policy = config()
+    policy["model"]["num_experts"] = layout.physical_experts
+    assert golden.contract(policy, 32, 96, "fp8", "balanced", 0)["numerical_contract"] == "mlg_bf16_before_route_v1"
+    for world in (8, 16, 32, 64, 128):
+        assert backend.mlg_ll_shape(world, 288, 8, 7168, 3072, 1, "fp8xfp4") == (world == 32)
+    assert not backend.mlg_ll_shape(32, 288, 8, 7168, 3072, 1, "fp8xfp8")
+    assert not backend.mlg_ll_shape(32, 288, 6, 7168, 3072, 1, "fp8xfp4")
+
+
 def test_mlg_cache_uses_layer_owner(monkeypatch):
     buf = SimpleNamespace(_agreed_ll=True)
     a, b = SimpleNamespace(), SimpleNamespace()

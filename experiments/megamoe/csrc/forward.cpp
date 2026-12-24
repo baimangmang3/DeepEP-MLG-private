@@ -35,6 +35,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     // EP128 pads 576 logical experts to five physical slots per rank.
     const auto ep = tiling_.epWorldSize;
     const bool grid = ((ep == 8 || ep == 16 || ep == 32 || ep == 64) && ep * tiling_.moeExpertPerRank == 576) ||
+                      (ep == 32 && tiling_.moeExpertPerRank == 9) ||
                       (ep == 128 && tiling_.moeExpertPerRank == 5);
     const bool mlg_pre = soft_clamp && !is_a4w4_ && optimized_tiling_->topkWeightsPrefetch &&
                          tiling_.h == 7168 && tiling_.hiddenDim == 6144 && tiling_.topK == 8 &&

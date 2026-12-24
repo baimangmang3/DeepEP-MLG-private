@@ -266,19 +266,22 @@ class MlgInference:
         registered = getattr(b, "_ll_inputs", None)
         short = registered is not None and total <= b._ll_rows
         data, scales = registered if short else (b.x, b.x_sf)
+        # A dedicated LL buffer registers x/x_sf directly. Only a buffer
+        # shared with a larger Wave allocation needs a separate _ll_inputs.
+        ll_window = registered is not None or getattr(b, "uses_ll", False)
         # Only a consecutive eager invocation using this exact step may
         # reuse zero-gate tails. Never depend on Python state during replay.
         previous = self._staged_tail
         self._staged_tail = None
         tail = None
         reuse = False
-        if registered is not None and not self._captured_tail:
+        if ll_window and not self._captured_tail:
             capture = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
             if capture is None or capture():
                 # Replaying a captured call can overwrite this buffer without
                 # a Python callback. Disable reuse for the rest of its life.
                 self._captured_tail = True
-            elif short and step is not None and len(chunks) == 1 and bs < total:
+            elif step is not None and len(chunks) == 1 and bs < total <= b._ll_rows:
                 stream = torch.npu.current_stream(data.device)
                 tail = (step, stream, data, scales, b.topk_idx, b.topk_weights)
                 reuse = (previous is not None and previous[0] is step and previous[1] == stream
