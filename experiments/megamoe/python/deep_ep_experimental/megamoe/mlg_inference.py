@@ -123,6 +123,8 @@ class MlgInference:
         self.rank = group.rank()
         self._group = group
         self._step_owner = object()
+        self._staged_tail = None
+        self._captured_tail = False
         self.auto_bs = auto_bs
         self.precision = precision
         self.capacity = capacity
@@ -176,6 +178,7 @@ class MlgInference:
         return plan
 
     def prepare(self, bs, *, lengths=None):
+        self._staged_tail = None
         if self.auto_bs:
             step = self.plan_step(bs, lengths=lengths)
             total = step.total
@@ -263,9 +266,26 @@ class MlgInference:
         registered = getattr(b, "_ll_inputs", None)
         short = registered is not None and total <= b._ll_rows
         data, scales = registered if short else (b.x, b.x_sf)
+        # Only a consecutive eager invocation using this exact step may
+        # reuse zero-gate tails. Never depend on Python state during replay.
+        previous = self._staged_tail
+        self._staged_tail = None
+        tail = None
+        reuse = False
+        if registered is not None and not self._captured_tail:
+            capture = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
+            if capture is None or capture():
+                # Replaying a captured call can overwrite this buffer without
+                # a Python callback. Disable reuse for the rest of its life.
+                self._captured_tail = True
+            elif short and step is not None and len(chunks) == 1 and bs < total:
+                stream = torch.npu.current_stream(data.device)
+                tail = (step, stream, data, scales, b.topk_idx, b.topk_weights)
+                reuse = (previous is not None and previous[0] is step and previous[1] == stream
+                         and all(x is y for x, y in zip(previous[2:], tail[2:])))
         for n, valid, offset in chunks:
             pos = slice(start, start+n)
-            if valid < n:
+            if valid < n and not reuse:
                 data[valid:n].view(torch.uint8).zero_()
                 scales[valid:n].view(torch.uint8).fill_(127)
                 if step is not None:
@@ -291,7 +311,9 @@ class MlgInference:
                 api.fp8_fp4_mega_moe(y[pos], *layer.routed, b, *layer.shared,
                                     activation="swiglu_soft_clamp", activation_clamp=self.clamp)
             start += n
+        self._staged_tail = tail
         return y[:bs]
 
     def destroy(self):
+        self._staged_tail = None
         self.buffer.destroy()
