@@ -445,7 +445,8 @@ def test_ll_pads_gate_up_and_down_as_one_layer(monkeypatch, packed):
 
 
 @pytest.mark.parametrize("ep", [8, 16, 32, 64, 128])
-def test_mlg_dual_capacity(peer, backend, monkeypatch, ep):
+@pytest.mark.parametrize("profile", ["dual", "prefill", "deferred"])
+def test_mlg_dual_capacity(peer, backend, monkeypatch, ep, profile):
     """One shared heap, two protocol regions. EP128 remains Wave-only."""
     dist, ext = backend.dist, backend.ext
     pg = dist.ProcessGroup()
@@ -459,6 +460,9 @@ def test_mlg_dual_capacity(peer, backend, monkeypatch, ep):
     backend.buffer._runtime.stream.synchronize = lambda: None
     ext.buffer_size = lambda *args, **kw: (262 if kw.get("native_ll") else 488) << 20
     ext.max_workspace_bytes = lambda *args, **kw: 8192 if kw.get("native_ll") else 16384
+    if profile == "deferred" and ep in (32, 64):
+        ext.max_workspace_bytes = lambda *args, **kw: args[5] * 32 if kw.get("native_ll") else 16384
+        monkeypatch.setattr(type(backend.buffer.x), "numel", lambda t: t.data.size, raising=False)
     monkeypatch.setattr(type(backend.buffer.x), "data_ptr", lambda t: t.data.ctypes.data, raising=False)
     ext._WaveWindow = lambda *args: SimpleNamespace(
         channels=42, target=lambda: b"x", post=lambda *a: None, finish=lambda: None,
@@ -473,17 +477,22 @@ def test_mlg_dual_capacity(peer, backend, monkeypatch, ep):
     ext.Plan = plan
     buf = api.SymmBuffer(pg, 576 if ep <= 64 else 640, 4096, 8, 7168, 3072, 1, "fp8xfp4",
                          activation="swiglu_soft_clamp", ranks_per_node=8,
-                         route_weight_before_quant=True, _mlg_dual=True)
+                         route_weight_before_quant=True, _mlg_dual=profile != "prefill",
+                         _mlg_prefill=profile == "prefill")
     try:
         assert buf.x.shape[0] == 4096
         assert buf._shared_workspace.shape == (16384,)
-        if ep == 128:
+        if ep == 128 or profile == "prefill":
             assert not buf.uses_ll and buf._ll_inputs is None
+            assert buf._fallback_bytes == 0
             return
         assert buf.uses_ll and buf._ll_inputs[0].shape == (1024, 7168)
         for n in [96, 1024, 1025, 4096, 96]:
             buf._prepare(n, capturing=False, call_backend="mte")
-            assert buf._plan.workspace_tensor is buf._shared_workspace
+            if profile == "deferred" and ep in (32, 64):
+                assert buf._plan.workspace_tensor.shape == ((16384 if n == 96 else 32768),)
+            else:
+                assert buf._plan.workspace_tensor is buf._shared_workspace
         assert calls == [
             (96, 1024, 4096, 262 << 20, 42),
             (1024, 1024, 4096, 262 << 20, 42),

@@ -386,7 +386,8 @@ __aicore__ inline void UpdateMoeExpertGmm1GlobalBuffer(
     int64_t k = Get<K_VALUE>(expertContext.problemShape);
     int64_t expertOffset = expertContext.expertIdx;
     gmmAddrInfo.expertTokenCount = static_cast<uint32_t>(Get<M_VALUE>(expertContext.problemShape));
-    int64_t globalTokenStartIndex = expertContext.globalTokenStartIndex + rowOffsetInExpert;
+    const int64_t logicalRow = expertContext.globalTokenStartIndex + rowOffsetInExpert;
+    const int64_t globalTokenStartIndex = logicalRow + workspace.waveRowDelta;
     uint32_t expertMGroupOffset = rowOffsetInExpert / L1_TILE_M_256;
     int64_t scaleK = Ops::Base::CeilDiv(k, static_cast<int64_t>(MXFP_DIVISOR_SIZE)) * MXFP_MULTI_BASE_SIZE;
 
@@ -394,7 +395,7 @@ __aicore__ inline void UpdateMoeExpertGmm1GlobalBuffer(
         gmmAddrInfo.gmm1OutGlobal = workspace.gmm1MmadResPtr + globalTokenStartIndex * n * sizeof(bfloat16_t);
     }
 
-    gmmAddrInfo.metaInfoGlobal = workspace.metaInfoPtr + globalTokenStartIndex * META_INFO_SIZE * sizeof(int32_t);
+    gmmAddrInfo.metaInfoGlobal = workspace.metaInfoPtr + logicalRow * META_INFO_SIZE * sizeof(int32_t);
     gmmAddrInfo.activationToGmm2Flag = reinterpret_cast<__gm__ int32_t*>(workspace.flagActivationToGmm2Ptr) +
                                        expertOffset * syncLayout.activationFlagSlotCountPerExpert +
                                        static_cast<uint64_t>(expertMGroupOffset) * INT_CACHELINE;

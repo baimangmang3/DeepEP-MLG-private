@@ -311,7 +311,8 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
             tiling_.numMaxTokensPerRank, tiling_.maxOutputSize, is_a8w4, tiling_.sharedExpertNum,
             tiling_.dispatchRanksPerNode, platform_, route_weight_before_quant, variable_token_counts,
             is_a4w4, ll_channels);
-        workspace_bytes = (ll || is_a4w4) ? optimized.workspace_bytes : std::max(workspace_bytes, optimized.workspace_bytes);
+        // Preweighted plans cannot launch the legacy kernel (see forward.cpp).
+        workspace_bytes = (ll || is_a4w4 || route_weight_before_quant) ? optimized.workspace_bytes : std::max(workspace_bytes, optimized.workspace_bytes);
         optimized_tiling_ = std::move(optimized.tiling);
     }
     TORCH_CHECK(!requires_optimized_ || optimized_available(),
@@ -421,7 +422,7 @@ int64_t max_workspace_bytes(int64_t hidden, int64_t intermediate, int64_t topk, 
                 tiling.bs, tiling.h, tiling.hiddenDim, tiling.topK, tiling.moeExpertPerRank, tiling.epWorldSize,
                 tiling.numMaxTokensPerRank, tiling.maxOutputSize, is_a8w4, tiling.sharedExpertNum,
                 tiling.dispatchRanksPerNode, platform, route_weight_before_quant, variable_token_counts, is_a4w4, native_ll);
-            mte_ws = (native_ll || is_a4w4) ? optimized.workspace_bytes : std::max(mte_ws, optimized.workspace_bytes);
+            mte_ws = (native_ll || is_a4w4 || route_weight_before_quant) ? optimized.workspace_bytes : std::max(mte_ws, optimized.workspace_bytes);
         }
         const int64_t reserve = static_cast<int64_t>(platform.system_workspace) + kReservedWorkspaceBytes;
         max_bytes = std::max(max_bytes, mte_ws + reserve);

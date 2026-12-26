@@ -116,7 +116,8 @@ class MlgInference:
     """One collective instance per precision. Enable auto_bs on all EP ranks for uneven rows."""
 
     def __init__(self, group, precision, *, capacity=256, experts=576, hidden=7168,
-                 intermediate=3072, topk=8, preweight=False, clamp=7.0, auto_bs=False):
+                 intermediate=3072, topk=8, preweight=False, clamp=7.0, auto_bs=False,
+                 prefill_only=False):
         import torch
         import math
         self.layout = ExpertLayout(group.size(), experts)
@@ -126,6 +127,9 @@ class MlgInference:
         self._staged_tail = None
         self._captured_tail = False
         self.auto_bs = auto_bs
+        if type(prefill_only) is not bool:
+            raise TypeError("prefill_only must be bool")
+        self.prefill_only = prefill_only
         self.precision = precision
         self.capacity = capacity
         self.clamp = float(clamp)
@@ -141,7 +145,8 @@ class MlgInference:
         self.buffer = api.SymmBuffer(
             group, self.layout.physical_experts, capacity, topk, hidden, intermediate,
             num_shared_experts=1, mma_type=PRECISIONS[precision], activation="swiglu_soft_clamp",
-            ranks_per_node=8, route_weight_before_quant=preweight, _mlg_dual=True)
+            ranks_per_node=8, route_weight_before_quant=preweight, _mlg_dual=not prefill_only,
+            _mlg_prefill=prefill_only)
         self._lookup = None
         if self.layout.physical_experts != experts:
             self._lookup = torch.tensor(self.layout.physical_ids(), device=self.buffer.x.device, dtype=torch.int32)
@@ -212,9 +217,11 @@ class MlgInference:
         # Tag the prepared GMM1 handle only. The panel cache dies with the
         # layer and never aliases the cache of another layer on this buffer.
         ll = getattr(self.buffer, "uses_ll", False)
+        # A preweighted Wave plan also excludes the legacy planar kernel.
+        tiled = ll or (self.prefill_only and self.buffer.route_weight_before_quant)
         routed = api.transform_weights_for_mega_moe(
             self.layout.pad_pair(self.rank, l1), self.layout.pad_pair(self.rank, l2),
-            activation="swiglu_soft_clamp", layout="tiled" if ll else "auto", keep_planar=not ll)
+            activation="swiglu_soft_clamp", layout="tiled" if tiled else "auto", keep_planar=not tiled)
         if ll:
             from types import SimpleNamespace
             routed[0]._mlg_panel_cache = SimpleNamespace(num_shared_experts=1)

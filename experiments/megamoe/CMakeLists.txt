@@ -9,8 +9,9 @@ execute_process(COMMAND "${Python_EXECUTABLE}" -c
     "import torch,torch_npu; from pathlib import Path; print(torch.utils.cmake_prefix_path); print(Path(torch_npu.__file__).parent)"
     OUTPUT_VARIABLE framework_paths OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
 string(REPLACE "\n" ";" framework_paths "${framework_paths}")
-list(GET framework_paths 0 torch_cmake)
-list(GET framework_paths 1 torch_npu_root)
+# The driver may print a diagnostic to stdout while importing torch_npu.
+list(GET framework_paths -2 torch_cmake)
+list(GET framework_paths -1 torch_npu_root)
 list(APPEND CMAKE_PREFIX_PATH "${torch_cmake}")
 find_package(Torch REQUIRED)
 find_library(TORCH_NPU_LIBRARY torch_npu PATHS "${torch_npu_root}/lib" NO_DEFAULT_PATH REQUIRED)

@@ -19,7 +19,26 @@ constexpr int64_t SIZE_INT_8 = 1U;
 constexpr int64_t SIZE_INT_32 = 4U;
 constexpr int64_t SIZE_BF_16 = 2U;
 
+// Keep route metadata and progress indexed by the full logical prefix.
+// Only the five large payload arrays use the same bounded Wave slots.
+HOST_DEVICE uint32_t PayloadWaveSlots(const MegaMoeOptimizedTilingData& t)
+{
+    if (t.panelPipeline || t.variableTokenCounts || !t.topkWeightsPrefetch ||
+        t.groupedMatmulMode != GROUPED_MATMUL_MODE_A8W4 || t.sharedExpertNum != 1U ||
+        t.h != 7168U || t.hiddenDim != 6144U || t.topK != 8U ||
+        (t.epWorldSize != 32U && t.epWorldSize != 64U) || t.numMaxTokensPerRank < 2048U ||
+        t.moeExpertPerRank * t.epWorldSize != 576U || t.aicNum != 32U) {
+        return 0U;
+    }
+    // Both 3 and 6 groups/Wave fit. The two-stage lag requires >= 3 slots.
+    constexpr uint32_t groups = 48U;
+    return t.mGroupsPerWave && t.mGroupsPerWave <= groups / 3U ? groups / t.mGroupsPerWave : 0U;
+}
+
 struct WorkspaceInfo {
+    GM_ADDR waveReleased{nullptr};
+    int64_t waveRowDelta{0};
+    uint32_t waveSlots{0};
     GM_ADDR dispatchRevDataPtr;
     GM_ADDR dispatchRevScalePtr;
     GM_ADDR activationQuantDataPtr;
@@ -65,23 +84,26 @@ private:
     {
         workspaceSize = 0;
         const int64_t packing = tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4 ? 2 : 1;
+        waveSlots = PayloadWaveSlots(*tilingData);
+        const int64_t payloadRows = waveSlots ? int64_t(waveSlots) * tilingData->mGroupsPerWave * L1_TILE_M_256
+                                              : tilingData->maxOutputSize;
         dispatchRevDataPtr = base;
-        workspaceSize += Ops::Base::CeilAlign(SIZE_INT_8 * tilingData->maxOutputSize * tilingData->h / packing, ALIGN_512);
+        workspaceSize += Ops::Base::CeilAlign(SIZE_INT_8 * payloadRows * tilingData->h / packing, ALIGN_512);
         dispatchRevScalePtr = base + workspaceSize;
 
         int64_t dispatchScaleElementsPerToken =
             Ops::Base::CeilDiv(static_cast<int64_t>(tilingData->h), static_cast<int64_t>(MXFP_DIVISOR_SIZE)) *
             MXFP_MULTI_BASE_SIZE;
         workspaceSize +=
-            Ops::Base::CeilAlign(SIZE_INT_8 * tilingData->maxOutputSize * dispatchScaleElementsPerToken, ALIGN_512);
+            Ops::Base::CeilAlign(SIZE_INT_8 * payloadRows * dispatchScaleElementsPerToken, ALIGN_512);
 
         activationQuantDataPtr = base + workspaceSize;
         workspaceSize += Ops::Base::CeilAlign(
-            SIZE_INT_8 * tilingData->maxOutputSize * tilingData->hiddenDim / ACTIVATION_N_HALF / packing, ALIGN_512);
+            SIZE_INT_8 * payloadRows * tilingData->hiddenDim / ACTIVATION_N_HALF / packing, ALIGN_512);
 
         activationQuantScalePtr = base + workspaceSize;
         workspaceSize += Ops::Base::CeilAlign(
-            SIZE_INT_8 * tilingData->maxOutputSize * tilingData->hiddenDim / ACTIVATION_N_HALF / MXFP_SCALE_GROUP_NUM,
+            SIZE_INT_8 * payloadRows * tilingData->hiddenDim / ACTIVATION_N_HALF / MXFP_SCALE_GROUP_NUM,
             ALIGN_512);
 
         expertRevTokenNumsPtr = base + workspaceSize;
@@ -169,6 +191,14 @@ private:
             flagSharedActivationDonePtr = base + workspaceSize;
             workspaceSize += static_cast<int64_t>(tilingData->aicNum) * INT_CACHELINE * SIZE_INT_32;
         }
+        if (waveSlots != 0U) {
+            // One counter per logical wave. Empty senders may advance many
+            // waves ahead, so generations must not share a counter.
+            waveReleased = base + workspaceSize;
+            const int64_t maxGroups = maxWavesPerExpert + moeExpertCount;
+            workspaceSize += SIZE_INT_32 * INT_CACHELINE *
+                             Ops::Base::CeilDiv(maxGroups, int64_t(tilingData->mGroupsPerWave));
+        }
         flagResetElementCount = (workspaceSize - flagRegionBeginOffset) / SIZE_INT_32;
 
         // W4 Dispatch 跨激活保留 cumsum；Activation 会覆盖对应 UB，
@@ -188,14 +218,14 @@ private:
         if (tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4) {
             // gmm1MmadRes：GMM1 matmul 输出，布局为 maxOutputSize × hiddenDim 个 BF16。
             gmm1MmadResPtr = base + workspaceSize;
-            workspaceSize += SIZE_BF_16 * tilingData->maxOutputSize * tilingData->hiddenDim;
+            workspaceSize += SIZE_BF_16 * payloadRows * tilingData->hiddenDim;
         }
         {
             if (useMteWaveCombine) {
                 workspaceSize = Ops::Base::CeilAlign(workspaceSize, static_cast<int64_t>(ALIGN_512));
             }
             gmm2MmadResPtr = base + workspaceSize;
-            const int64_t gmm2OutputBytes = SIZE_BF_16 * tilingData->maxOutputSize * tilingData->h;
+            const int64_t gmm2OutputBytes = SIZE_BF_16 * payloadRows * tilingData->h;
             workspaceSize += useMteWaveCombine ? Ops::Base::CeilAlign(gmm2OutputBytes, static_cast<int64_t>(ALIGN_512))
                                                : gmm2OutputBytes;
         }

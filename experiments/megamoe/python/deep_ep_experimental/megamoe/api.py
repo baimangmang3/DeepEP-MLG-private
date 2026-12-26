@@ -167,6 +167,7 @@ class SymmBuffer:
         route_weight_before_quant: bool = False,
         variable_token_counts: bool = False,
         _mlg_dual: bool = False,
+        _mlg_prefill: bool = False,
     ):
         import torch
         import torch.distributed as dist
@@ -206,7 +207,7 @@ class SymmBuffer:
             mlg_soft_ll = activation == "swiglu_soft_clamp" and mlg_ll_shape(
                 size, num_experts, num_topk, hidden, intermediate_hidden, num_shared_experts, mma_type
             )
-            if route_weight_before_quant and (activation == "swiglu" or mlg_soft_ll):
+            if not _mlg_prefill and route_weight_before_quant and (activation == "swiglu" or mlg_soft_ll):
                 local = ranks_per_node or int(os.environ.get("LOCAL_WORLD_SIZE") or 0)
                 if _mlg_dual and mlg_soft_ll and not self._ll_view:
                     ll_rows = min(num_max_tokens_per_rank, _MLG_LL_ROWS)
@@ -386,6 +387,7 @@ class SymmBuffer:
         self._plans_by_key = {}
         self._retained_replay_bs = set()
         self._shared_workspace = None
+        self._deferred_panel_bytes = 0
         self._mte_context = None
         self._mte_capable = mte_capable
         self._mte_max_tokens = mte_max_tokens
@@ -441,7 +443,14 @@ class SymmBuffer:
                 ws_bytes = workspace_bytes(num_max_tokens_per_rank, use_ll and ll_rows == num_max_tokens_per_rank)
                 if use_ll and ll_rows < num_max_tokens_per_rank:
                     # Both paths execute serially on runtime.stream.
-                    ws_bytes = max(ws_bytes, workspace_bytes(ll_rows, True))
+                    panel_bytes = workspace_bytes(ll_rows, True)
+                    if (_mlg_dual and mlg_soft_ll and size in (32, 64) and num_experts == 576
+                            and num_max_tokens_per_rank >= 2048 and ws_bytes < panel_bytes):
+                        # A P worker need not materialize the largest possible D plan.
+                        # Preserve the same registered LL window and all LL shapes.
+                        self._deferred_panel_bytes = panel_bytes
+                    else:
+                        ws_bytes = max(ws_bytes, panel_bytes)
                 if ws_bytes > 0:
                     self._shared_workspace = torch.empty((ws_bytes,), dtype=torch.uint8, device=self._device)
         except Exception as failure:
@@ -772,6 +781,20 @@ class SymmBuffer:
                 if self._ll_inputs is not None:
                     plan_max_tokens = self._ll_rows
                 extra_kwargs["ll_channels"] = self._ll_channels
+                if getattr(self, "_deferred_panel_bytes", 0) and workspace_hint is not None:
+                    # An existing graph may retain the original Wave storage.
+                    # Grow once only when the actual LL launch exceeds it.
+                    need = ext.max_workspace_bytes(
+                        self.hidden, self.intermediate_hidden, self.num_topk,
+                        self.num_experts // self.group.size(), self.group.size(),
+                        bs, True, self.num_shared_experts, self.ranks_per_node,
+                        True, False, False, 0, native_ll=True)
+                    if need > workspace_hint.numel():
+                        import torch
+                        workspace_hint = torch.empty((self._deferred_panel_bytes,),
+                                                     dtype=torch.uint8, device=self._device)
+                        self._shared_workspace = workspace_hint
+                        self._deferred_panel_bytes = 0
             if call_backend == "urma":
                 extra_kwargs["backend"] = call_backend
                 if shared_intermediate > 0:

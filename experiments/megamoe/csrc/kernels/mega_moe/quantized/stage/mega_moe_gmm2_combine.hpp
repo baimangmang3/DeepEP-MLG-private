@@ -622,14 +622,15 @@ __aicore__ inline void UpdateMoeExpertGmm2GlobalBuffer(const GmmExecutionConfig&
     uint64_t gmm1OutputDim = static_cast<uint64_t>(Get<N_VALUE>(expertContext.problemShape));
     gmmAddrInfo.expertTokenCount = static_cast<uint32_t>(Get<M_VALUE>(expertContext.problemShape));
     uint64_t tokenHiddenDim = static_cast<uint64_t>(Get<K_VALUE>(expertContext.problemShape));
-    uint64_t globalTokenStartIndex = static_cast<uint64_t>(expertContext.globalTokenStartIndex) + rowOffsetInExpert;
+    const int64_t logicalRow = static_cast<int64_t>(expertContext.globalTokenStartIndex) + rowOffsetInExpert;
+    const int64_t globalTokenStartIndex = logicalRow + workspace.waveRowDelta;
     uint32_t expertMGroupOffset = rowOffsetInExpert / L1_TILE_M_256;
     uint64_t activationOutputWidth = gmm1OutputDim / ACTIVATION_N_HALF;
     uint64_t activationScaleWidth =
         Ops::Base::CeilDiv(activationOutputWidth, static_cast<uint64_t>(MXFP_DIVISOR_SIZE)) * MXFP_MULTI_BASE_SIZE;
 
     gmmAddrInfo.gmm2OutGlobal = workspace.gmm2MmadResPtr + globalTokenStartIndex * tokenHiddenDim * sizeof(bfloat16_t);
-    gmmAddrInfo.metaInfoGlobal = workspace.metaInfoPtr + globalTokenStartIndex * META_INFO_SIZE * sizeof(int32_t);
+    gmmAddrInfo.metaInfoGlobal = workspace.metaInfoPtr + logicalRow * META_INFO_SIZE * sizeof(int32_t);
     gmmAddrInfo.aGlobal = workspace.activationQuantDataPtr + globalTokenStartIndex * activationOutputWidth /
                                                                  activationOutputElementsPerByte *
                                                                  sizeof(ActivationOutType);
@@ -769,7 +770,7 @@ __aicore__ inline void RunTokenCombineSlice(const MoeStageCommonConfig& common, 
                                                      ? InitWaveCombineBuffers(common, scratch)
                                                      : InitWaveCombineBuffers<false, 2U>(common, scratch));
     GM_ADDR sliceOutput =
-        params.workspaceInfo.gmm2MmadResPtr + globalRowStart * common.tokenHiddenDim * sizeof(bfloat16_t);
+        params.workspaceInfo.gmm2MmadResPtr + (globalRowStart + params.workspaceInfo.waveRowDelta) * common.tokenHiddenDim * sizeof(bfloat16_t);
     uint32_t localSequence = 0U;
     uint32_t& rowSequence = persistentSequence != nullptr ? *persistentSequence : localSequence;
     timer.SetSlice(expertContext.expertIdx, rowStart, rowCount);

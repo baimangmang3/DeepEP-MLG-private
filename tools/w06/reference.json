@@ -1,0 +1,57 @@
+{
+  "wheel_sha256": "8267668a23f12e19a3fb69c23db6538da8df856f1e5a47b0fe7b412737c46380",
+  "python": "3.12.16 (main, Oct 28 2026, 13:47:05) [GCC 12.3.1 (openEuler 12.3.1-110.oe2403sp4)]",
+  "direct": {
+    "topk_idx_bits": 64,
+    "torch": "2.13.0+cpu",
+    "torch_cxx11_abi": true,
+    "torch_npu": "2.13.0"
+  },
+  "cann": {
+    "timestamp": "20261125_143419403",
+    "version": "9.3.0"
+  },
+  "compiler": {
+    "id": "GNU",
+    "version": "12.3.1"
+  },
+  "cmake_version": "cmake version 4.4.4",
+  "kernel_sha256": "8bf8dbb6e6a71ff53743d133417ef461497a4269fccf2dfd503a95c7f0adc92e",
+  "python_modules": {
+    "deep_ep_experimental/megamoe/__init__.py": "861192b415820353a63f2887c03e38b60daddfbe19e442fcced0a16e9ff590e2",
+    "deep_ep_experimental/megamoe/_autograd.py": "9f45059a90565f46899dc1efe4b87affb179c0f077813996041c7519c81b2c9b",
+    "deep_ep_experimental/megamoe/_bf16.py": "07c21e10e3d7c61079e80744730f411786a12537742d9e14ab0f5597d7535a69",
+    "deep_ep_experimental/megamoe/api.py": "70866936579b712a89f8f96c2ea8d57b7250825663ed3bbfbc7304658092f64c",
+    "deep_ep_experimental/megamoe/backend.py": "37e8298b0f2f0ed1b81538f87e422e4cce642b553f86ad2a101a4b3164aff06a",
+    "deep_ep_experimental/megamoe/benchmark.py": "bf5cb922f47144e7ff9ebf9086e186d721428170705931cefa37631c2d933b49",
+    "deep_ep_experimental/megamoe/clock.py": "5713a1e741b3d82807db64bf510e7cd8872ae6e499bd29e1d33f9c4588137f14",
+    "deep_ep_experimental/megamoe/example.py": "cb1ccc2bbb37ac35a07113b4943c03cbdfcfb55db70602fe9c69b5559c8709b5",
+    "deep_ep_experimental/megamoe/golden.py": "9291168b3c4df8f91a8166cf2a043fb676d385d4eb96e2b597e9cdee8578cd0e",
+    "deep_ep_experimental/megamoe/ll_weights.py": "0471005ad4bba4fa2f3bdab630a0904f0f9454721ada61b9fb18adeba09ef5e2",
+    "deep_ep_experimental/megamoe/mhc.py": "e3733adc5e4368d5d4fe69e21f3c2b8c745960a9e1b79ee1f62282b21ba59b71",
+    "deep_ep_experimental/megamoe/mixed_ll.py": "17de15fc9e75c4ca58e887036559991a89b4ed961c9df3466c25d1b5e7c61e17",
+    "deep_ep_experimental/megamoe/mlg_inference.py": "aa150ea3934f1030d11d9cf1675d707f2644aad4384a7b4bf3ea911e1c16899a",
+    "deep_ep_experimental/megamoe/performance.py": "71531377553568e798c906aee3483f1eda05e292cc1a39e820b5e3b571b556d7",
+    "deep_ep_experimental/megamoe/reference.py": "68be4b728c55a5b49b7223d2ecbd2fd8641eea805b22c246060c5e989d735122",
+    "deep_ep_experimental/megamoe/urma_trace.py": "1275d746e6591e72fcc8439ecdc880e9ba0a8931dcad60a22f9a74a2cc05b6e0",
+    "deep_ep_experimental/megamoe/validation.py": "961f327a77a6273606a221b6f6754ccdd6593805a1bd0f80bc9c21704652ff72",
+    "deep_ep_experimental/megamoe/weights.py": "395bed874f1a5b45c4eff60c1252d8c30f2b8811b2117dfaa46f5cec1a8a3ede",
+    "deep_ep_experimental/megamoe/timer/__init__.py": "d2a21643661aaaddaff9ba1b67bf4a1bfb2a7370e21c73e09aec092dedfed51a",
+    "deep_ep_experimental/megamoe/timer/__main__.py": "fa01877beec9d9481b7a6d2645cf8a8eb7a12ff31a390abc6ff581013535b050",
+    "deep_ep_experimental/megamoe/timer/breakdown.py": "15bc707cc61eaa6be2c51d1d9b9582a7272a0adb4ba11d8411ea4967a1c4f1a5",
+    "deep_ep_experimental/megamoe/timer/parse_timer_csv.py": "f06279f9573437cc63cfc1c28cd06c74195952ba9f1536a1f88c52e909f9ea4b",
+    "deep_ep_experimental/megamoe/timer/protocol.py": "56a266a3e47e51930a88ee568a7d839c39c32a7b45dc1ffd97c5162dca6e3208",
+    "deep_ep_experimental/megamoe/timer/trace_parser.py": "fabf64fa108c9f44cc6491725fc66f64e895d6384a3cf36338627adbafd99130",
+    "deep_ep_experimental/megamoe/timer/bf16/__init__.py": "a114665a96d96de984552ed5c5e771af8419b926f8d358fae351f32541daa3b4",
+    "deep_ep_experimental/megamoe/timer/bf16/__main__.py": "dc399157d197cd2d50714c2a40a188a9950ac9473e659ffd03ead5bf200e6d35",
+    "deep_ep_experimental/megamoe/timer/bf16/capture.py": "2a911b988613bbf7a75045b077e35a1752c135e332e11c39580977a4f14064b1",
+    "deep_ep_experimental/megamoe/timer/bf16/protocol.py": "4648b41a72fd9fc6ede3a67accf51ddd0e11087504c421dacdb3a202bd99cb92",
+    "deep_ep_experimental/megamoe/timer/bf16/trace_parser.py": "4e20578f7ac9b07c1e423b28686a80b234f439714839de396f0a5f17b0f69ab2",
+    "deep_ep_experimental/megamoe/timer/w4a8/__init__.py": "60dbac8dc59f980a163cabbe67387d6629c73c1f8fa3f9cd591996a278ad3eed",
+    "deep_ep_experimental/megamoe/timer/w4a8/__main__.py": "7d8a3b15250704f2aec8fc9b6e7340218bc745d4468fbf90ca76d238fda0136b",
+    "deep_ep_experimental/megamoe/timer/w4a8/breakdown.py": "0651e39a0a7fce1b8d72dd872bfe1b72d51d1659617c161ac2ed3dcbe341e393",
+    "deep_ep_experimental/megamoe/timer/w4a8/parse_timer_csv.py": "3ec925113f0974425a9211e6499fa04ed039b2d6a4a4dc809fa1cee09c2ff36d",
+    "deep_ep_experimental/megamoe/timer/w4a8/protocol.py": "92680c102dd7a5f058d7e74a2a9f831ce66f709ccd14bfd08f6fbcd8ea861bd3",
+    "deep_ep_experimental/megamoe/timer/w4a8/trace_parser.py": "d84eea6de07b4b77ca4271e38774703b94acd3994cb17f8c922407ac58f4227a"
+  }
+}
